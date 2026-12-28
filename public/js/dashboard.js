@@ -263,6 +263,13 @@
                 <button class="btn btn-outline" type="button" id="detect-btn">Check</button>
               </div>
               <div id="detect-result" class="hint" style="margin-top:8px"></div>
+              <div id="source-help" class="source-help" hidden>
+                <div>
+                  <strong id="source-error" role="alert"></strong>
+                  <p class="hint" id="source-wait"></p>
+                </div>
+                <button class="btn btn-sm btn-outline" id="choose-audio" type="button">Pilih file audio</button>
+              </div>
             </div>
 
             <div id="source-file" ${state.mode === 'file' ? '' : 'hidden'}>
@@ -330,6 +337,63 @@
 
     const urlInput = $('#url-input');
     const fileInput = $('#file-input');
+    const detectBtn = $('#detect-btn');
+    const convertBtn = $('#convert-btn');
+    const help = $('#source-help');
+    let checking = false;
+    let converting = false;
+    let resumeAt = 0;
+    let countdown;
+
+    function refreshControls() {
+      const paused = state.mode === 'url' && resumeAt > Date.now();
+      detectBtn.disabled = checking || converting || paused;
+      convertBtn.disabled = checking || converting || paused || outOfQuota ||
+        (state.me.quota.left !== null && state.me.quota.left <= 0);
+    }
+
+    function clearHelp() {
+      clearInterval(countdown);
+      resumeAt = 0;
+      help.hidden = true;
+      refreshControls();
+    }
+
+    function showSourceError(data) {
+      clearHelp();
+      $('#detect-result').textContent = '';
+      $('#source-error').textContent = data.error;
+      help.hidden = false;
+      const wait = $('#source-wait');
+      wait.textContent = 'Pilih file audio dari perangkat ini untuk melanjutkan dengan pengaturan yang sama.';
+      if (data.retryAfter > 0) {
+        resumeAt = Date.now() + data.retryAfter * 1000;
+        const update = () => {
+          if (!help.isConnected) return clearInterval(countdown);
+          const left = Math.ceil((resumeAt - Date.now()) / 1000);
+          if (left > 0) {
+            wait.textContent = `Coba lagi dalam ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')} atau pilih file audio sekarang.`;
+          } else {
+            clearInterval(countdown);
+            wait.textContent = 'Jeda selesai. Coba lagi atau pilih file audio.';
+            refreshControls();
+          }
+        };
+        countdown = setInterval(update, 1000);
+        update();
+      }
+      refreshControls();
+    }
+
+    urlInput.addEventListener('input', () => {
+      $('#detect-result').textContent = '';
+      clearHelp();
+    });
+
+    $('#choose-audio').addEventListener('click', () => {
+      $('[data-mode="file"]').click();
+      fileInput.click();
+    });
 
     $$('[data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -337,6 +401,7 @@
         $$('[data-mode]').forEach((b) => b.classList.toggle('is-active', b === btn));
         $('#source-url').hidden = state.mode !== 'url';
         $('#source-file').hidden = state.mode !== 'file';
+        refreshControls();
       });
     });
 
@@ -355,18 +420,26 @@
     }
     updateAmplifyHint();
 
-    $('#detect-btn').addEventListener('click', async () => {
+    detectBtn.addEventListener('click', async () => {
       const url = urlInput.value.trim();
       if (!url) return;
       const out = $('#detect-result');
+      checking = true;
+      clearHelp();
       out.textContent = 'Reading…';
       try {
         const meta = await api('/api/detect', { method: 'POST', body: { url } });
+        if (!out.isConnected || urlInput.value.trim() !== url) return;
         out.innerHTML = `<strong style="color:var(--fg)">${esc(meta.title)}</strong> · ${esc(meta.artist || 'unknown')} · ${esc(
           meta.duration
         )} · ${meta.estimatedParts} part(s)`;
       } catch (err) {
-        out.textContent = err.message;
+        if (!out.isConnected || urlInput.value.trim() !== url) return;
+        if ((err.status === 429 || err.status === 502) && err.data?.error) showSourceError(err.data);
+        else out.textContent = err.message;
+      } finally {
+        checking = false;
+        refreshControls();
       }
     });
 
@@ -387,18 +460,26 @@
       $('#file-name').textContent = fileInput.files.length ? fileInput.files.length + ' file(s) selected · ' + Array.from(fileInput.files).map((f) => f.name).join(', ') : '';
     });
 
-    $('#convert-btn').addEventListener('click', startConvert);
+    convertBtn.addEventListener('click', startConvert);
 
     async function startConvert() {
-      const btn = $('#convert-btn');
-      btn.disabled = true;
+      const fromLink = state.mode === 'url';
+      converting = true;
+      clearHelp();
+      $('#job-card').hidden = true;
+      urlInput.readOnly = fromLink;
 
       try {
         if (state.mode === 'file' && fileInput.files.length > 1) {
           if (!window.BMSBulk) throw new Error('Bulk converter is unavailable. Reload this page.');
-          await window.BMSBulk.start(Array.from(fileInput.files), {
-            api, toast, paintUser, me: state.me, preset: state.preset, normalize: $('#normalize').checked
-          });
+          try {
+            await window.BMSBulk.start(Array.from(fileInput.files), {
+              api, toast, paintUser, me: state.me, preset: state.preset, normalize: $('#normalize').checked
+            });
+          } finally {
+            converting = false;
+            refreshControls();
+          }
           return;
         }
         let jobId;
@@ -406,7 +487,9 @@
         if (state.mode === 'url') {
           const url = urlInput.value.trim();
           if (!url) throw new Error('Paste a link first.');
-          const res = await api('/api/convert', { method: 'POST', body: { url, preset: state.preset } });
+          const res = await api('/api/convert', { method: 'POST', body: {
+            url, preset: state.preset, normalize: $('#normalize').checked
+          } });
           jobId = res.jobId;
         } else {
           if (!fileInput.files.length) throw new Error('Choose a file first.');
@@ -418,20 +501,31 @@
           jobId = res.jobId;
         }
 
-        watchJob(jobId);
+        if (convertBtn.isConnected) watchJob(jobId, fromLink);
       } catch (err) {
-        btn.disabled = false;
-        toast(err.message, 'error');
+        converting = false;
+        urlInput.readOnly = false;
+        refreshControls();
+        if (fromLink && err.data?.code === 'YT_RATE_LIMIT' && convertBtn.isConnected) showSourceError(err.data);
+        else toast(err.message, 'error');
       }
     }
 
-    function watchJob(jobId) {
+    function watchJob(jobId, fromLink) {
       const card = $('#job-card');
+      $('#job-title').textContent = 'Working…';
+      $('#job-badge').textContent = 'running';
+      $('#job-badge').className = 'badge row-end';
+      $('#job-message').textContent = 'Starting…';
+      $('#job-percent').textContent = '0%';
+      $('#job-fill').style.width = '0%';
+      $('#parts-wrap').hidden = true;
       card.hidden = false;
 
-      const stages = ['metadata', 'downloading', 'converting', 'splitting', 'done'];
+      const stages = [fromLink ? 'downloading' : 'reading', 'probing', 'converting', 'splitting', 'done'];
       const labels = {
-        metadata: 'Reading metadata',
+        reading: 'Reading file',
+        probing: 'Analysing audio',
         downloading: 'Downloading source',
         converting: 'Converting audio',
         splitting: 'Splitting for Roblox',
@@ -449,15 +543,21 @@
       }
 
       const onData = (job) => {
+        if (!card.isConnected) return source?.close();
+        if (job.stage === 'done' || job.stage === 'error') {
+          source?.close();
+          converting = false;
+          urlInput.readOnly = false;
+          refreshControls();
+        }
         $('#job-message').textContent = job.message || 'Working…';
         $('#job-percent').textContent = `${job.percent || 0}%`;
         $('#job-fill').style.width = `${job.percent || 0}%`;
         if (job.meta && job.meta.title) $('#job-title').textContent = job.meta.title;
 
-        const order = ['metadata', 'downloading', 'converting', 'splitting', 'done'];
-        const idx = order.indexOf(job.stage);
+        const idx = stages.indexOf(job.stage === 'storing' ? 'splitting' : job.stage);
         $$('#stage-list .stage-item').forEach((li) => {
-          const i = order.indexOf(li.dataset.stage);
+          const i = stages.indexOf(li.dataset.stage);
           li.classList.toggle('is-done', idx > i || job.stage === 'done');
           li.classList.toggle('is-active', i === idx && job.stage !== 'done');
         });
@@ -465,23 +565,25 @@
         if (job.stage === 'done') {
           $('#job-badge').textContent = 'complete';
           $('#job-badge').className = 'badge badge-success row-end';
-          $('#convert-btn').disabled = false;
           paintParts(job.parts || []);
-          if (source) source.close();
           if (state.me.quota.left !== null) {
             state.me.quota.left = Math.max(0, state.me.quota.left - 1);
             $('#quota-text').textContent = `${state.me.quota.left} / ${state.me.quota.limit}`;
             const liveQuota = $('#bms-stat-quota');
             if (liveQuota) liveQuota.textContent = String(state.me.quota.left);
+            refreshControls();
           }
         }
 
         if (job.stage === 'error') {
+          if (fromLink && /^(YT_|SOURCE_|YTDLP_)/.test(job.code)) {
+            card.hidden = true;
+            showSourceError(job);
+            return;
+          }
           $('#job-badge').textContent = 'failed';
           $('#job-badge').className = 'badge badge-danger row-end';
           $('#job-message').textContent = job.error || 'Conversion failed.';
-          $('#convert-btn').disabled = false;
-          if (source) source.close();
         }
       };
 
@@ -504,14 +606,16 @@
       async function poll() {
         for (let i = 0; i < 400; i += 1) {
           await new Promise((r) => setTimeout(r, 1500));
+          if (!card.isConnected) return;
           try {
             const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
             onData(job);
             if (job.stage === 'done' || job.stage === 'error') return;
           } catch {
-            return;
+            break;
           }
         }
+        onData({ stage: 'error', error: 'Status konversi tidak bisa dibaca. Cek koneksi lalu coba lagi.' });
       }
     }
 

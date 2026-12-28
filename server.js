@@ -126,6 +126,19 @@ function createJob(user) {
   return job;
 }
 
+function jobStatus(job) {
+  return {
+    stage: job.stage,
+    message: job.message,
+    percent: job.percent,
+    parts: job.parts,
+    meta: job.meta,
+    error: job.error,
+    code: job.code,
+    retryAfter: job.retryAt ? Math.max(0, Math.ceil((job.retryAt - Date.now()) / 1000)) : undefined,
+  };
+}
+
 function setStage(job, stage, message, percent) {
   job.stage = stage;
   job.message = message;
@@ -133,14 +146,7 @@ function setStage(job, stage, message, percent) {
 
   const listeners = streams.get(job.id);
   if (listeners && listeners.size) {
-    const payload = JSON.stringify({
-      stage: job.stage,
-      message: job.message,
-      percent: job.percent,
-      parts: job.parts,
-      meta: job.meta,
-      error: job.error,
-    });
+    const payload = JSON.stringify(jobStatus(job));
     for (const res of listeners) {
       try {
         res.write(`data: ${payload}\n\n`);
@@ -169,17 +175,16 @@ async function runPipeline(job, user, input, options) {
         platform: 'upload',
       };
     } else {
-      setStage(job, 'metadata', 'Reading source metadata…', 4);
-      job.meta = await convert.metadata(input.url);
-
       setStage(job, 'downloading', 'Downloading source audio…', 10);
-      sourceFile = await convert.extract(input.url, workDir, (pct, msg) => setStage(job, 'downloading', msg, pct));
+      const source = await convert.extract(input.url, workDir, (pct, msg) => setStage(job, 'downloading', msg, pct));
+      sourceFile = source.filePath;
+      job.meta = source.meta;
       job.meta.platform = /soundcloud/i.test(input.url) ? 'soundcloud' : 'youtube';
     }
 
+    setStage(job, 'probing', 'Analysing audio…', 55);
     const probe = await convert.probe(sourceFile);
     job.meta.durationSec = job.meta.durationSec || probe.durationSec;
-    setStage(job, 'probing', 'Analysing audio…', 55);
 
     const outputFile = path.join(workDir, `${slug(job.meta.title)}-${job.id.slice(0, 6)}.ogg`);
     setStage(job, 'converting', `Converting at ${options.speed}× …`, 62);
@@ -233,17 +238,22 @@ async function runPipeline(job, user, input, options) {
 
     bumpUsage(user.id);
   } catch (err) {
-    console.error('[pipeline]', err);
-    job.error = err.message || 'Conversion failed.';
-    setStage(job, 'error', job.error, 100);
+    const sourceFailure = job.stage === 'downloading';
+    job.code = sourceFailure ? err.code || 'SOURCE_UNAVAILABLE' : 'CONVERSION_FAILED';
+    console.error('[pipeline]', job.stage, job.code);
+    job.error = sourceFailure ? err.message : 'Konversi gagal. Periksa format dan isi file audio.';
+    if (err.retryAfter) job.retryAt = Date.now() + err.retryAfter * 1000;
+    setStage(job, 'error', job.error);
 
     store.pushActivity({
       userId: user.id,
       type: 'convert_failed',
-      title: input.kind === 'upload' ? input.originalName : input.url,
+      title: input.kind === 'upload' ? input.originalName : job.meta?.title || 'Audio link',
       error: job.error,
     });
   } finally {
+    // Expire finished jobs even if the client only used the live stream.
+    setTimeout(() => jobs.delete(job.id), 5 * 60 * 1000).unref();
     fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
     if (input.kind === 'upload') fsp.rm(input.filePath, { force: true }).catch(() => {});
   }
@@ -462,6 +472,12 @@ app.get('/checkout', (req, res) => {
 
 /* ------------------------------------------------------------------ convert */
 
+function sourceFailureResponse(res, err) {
+  if (err.retryAfter) res.set('Retry-After', String(err.retryAfter));
+  const limited = err.code === 'YT_RATE_LIMIT' || err.code === 'SOURCE_RATE_LIMIT';
+  return res.status(limited ? 429 : 502).json({ error: err.message, code: err.code, retryAfter: err.retryAfter });
+}
+
 app.post('/api/detect', auth.requireAuth, async (req, res) => {
   const url = String(req.body?.url || '').trim();
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'A valid URL is required.' });
@@ -479,7 +495,7 @@ app.post('/api/detect', auth.requireAuth, async (req, res) => {
       estimatedParts: Math.max(1, Math.ceil(meta.durationSec / config.roblox.maxAssetSeconds)),
     });
   } catch (err) {
-    res.status(502).json({ error: err.message || 'Could not read that link.', code: err.code, detail: err.message });
+    sourceFailureResponse(res, err);
   }
 });
 
@@ -495,6 +511,9 @@ app.post('/api/convert', auth.requireAuth, async (req, res) => {
 
   const url = String(req.body?.url || '').trim();
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'A valid URL is required.' });
+
+  const pause = convert.sourcePause(url);
+  if (pause) return sourceFailureResponse(res, pause);
 
   const presetId = String(req.body?.preset || 'default');
   const preset = config.presets[presetId] || config.presets.default;
@@ -559,18 +578,7 @@ app.get('/api/jobs/:id', auth.requireAuth, (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job || job.userId !== req.user.id) return res.status(404).json({ error: 'Job not found.' });
 
-  res.json({
-    stage: job.stage,
-    message: job.message,
-    percent: job.percent,
-    parts: job.parts,
-    meta: job.meta,
-    error: job.error,
-  });
-
-  if (job.stage === 'done' || job.stage === 'error') {
-    setTimeout(() => jobs.delete(job.id), 5 * 60 * 1000);
-  }
+  res.json(jobStatus(job));
 });
 
 app.get('/api/jobs/:id/stream', auth.requireAuth, (req, res) => {
@@ -582,16 +590,7 @@ app.get('/api/jobs/:id/stream', auth.requireAuth, (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
-  res.write(
-    `data: ${JSON.stringify({
-      stage: job.stage,
-      message: job.message,
-      percent: job.percent,
-      parts: job.parts,
-      meta: job.meta,
-      error: job.error,
-    })}\n\n`
-  );
+  res.write(`data: ${JSON.stringify(jobStatus(job))}\n\n`);
 
   if (!streams.has(job.id)) streams.set(job.id, new Set());
   streams.get(job.id).add(res);

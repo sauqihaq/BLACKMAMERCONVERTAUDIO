@@ -1,0 +1,112 @@
+'use strict';
+
+// No network or real credentials. Only the source subprocess is stubbed.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const childProcess = require('node:child_process');
+const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
+
+function loadConverter(t, respond) {
+  const calls = [];
+  const original = childProcess.spawn;
+  const env = process.env;
+  process.env = { ...env, YTDLP_COOKIES: '', YTDLP_COOKIES_FILE: '', YTDLP_EXTRA_ARGS: '' };
+  childProcess.spawn = (_, args) => {
+    calls.push(args);
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    process.nextTick(() => {
+      const { stdout = '', stderr = '', code = 0 } = respond(args);
+      child.stdout.end(stdout);
+      child.stderr.end(stderr);
+      child.emit('close', code);
+    });
+    return child;
+  };
+  const mod = require.resolve('../lib/convert');
+  delete require.cache[mod];
+  const convert = require(mod);
+  childProcess.spawn = original;
+  t.after(() => {
+    process.env = env;
+    delete require.cache[mod];
+  });
+  return { convert, calls };
+}
+
+const youtube = 'https://youtu.be/test-fixture';
+
+test('429 warning wins over the final verification error and pauses only YouTube', async (t) => {
+  const { convert, calls } = loadConverter(t, () => ({
+    code: 1,
+    stderr: 'WARNING: [youtube] HTTP Error 429: Too Many Requests\n' +
+      'ERROR: Sign in to confirm you’re not a bot. private-diagnostic',
+  }));
+  await assert.rejects(convert.extract(youtube, '.'), (err) => {
+    assert.equal(err.code, 'YT_RATE_LIMIT');
+    assert.ok(err.retryAfter > 0 && err.retryAfter <= 300);
+    assert.doesNotMatch(err.message, /cookies|expired|private-diagnostic/i);
+    return true;
+  });
+  await assert.rejects(convert.metadata('https://www.youtube.com/watch?v=fixture'), { code: 'YT_RATE_LIMIT' });
+  assert.equal(calls.length, 1);
+  assert.equal(convert.sourcePause('https://soundcloud.com/test'), null);
+  assert.equal(convert.sourcePause('https://notyoutube.com'), null);
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 301000;
+    assert.equal(convert.sourcePause(youtube), null);
+  } finally {
+    Date.now = now;
+  }
+});
+
+for (const [message, code] of [
+  ['Sign in to confirm you’re not a bot', 'SOURCE_VERIFICATION'],
+  ['HTTP Error 403: Forbidden', 'SOURCE_FORBIDDEN'],
+  ['This does not look like a Netscape format cookies file', 'SOURCE_CONFIG'],
+  ['Requested format is not available', 'SOURCE_UNAVAILABLE'],
+]) {
+  test(code + ' ends the job once without exposing raw diagnostics', async (t) => {
+    const { convert, calls } = loadConverter(t, () => ({
+      code: 1, stderr: 'ERROR: ' + message + ' private-diagnostic',
+    }));
+    await assert.rejects(convert.extract(youtube, '.'), (error) => {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.message, /private-diagnostic|expired/);
+      return true;
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(convert.sourcePause(youtube), null);
+  });
+}
+
+test('one process returns metadata and the final file alongside progress', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bms-test-'));
+  const filepath = path.join(dir, 'source.ogg');
+  fs.writeFileSync(filepath, '');
+  t.after(() => { fs.unlinkSync(filepath); fs.rmdirSync(dir); });
+  const { convert, calls } = loadConverter(t, () => ({
+    stdout: '[download] 100% of 10KiB\n' + JSON.stringify({ filepath, title: 'Test\t音', uploader: 'Local', duration: 4.6 }),
+  }));
+  const result = await convert.extract(youtube, dir);
+  assert.equal(result.filePath, filepath);
+  assert.equal(result.meta.title, 'Test\t音');
+  assert.equal(result.meta.artist, 'Local');
+  assert.equal(result.meta.durationSec, 4.6);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].some((item) => item.startsWith('after_move:')));
+  assert.ok(!calls[0].includes('--simulate'));
+});
+
+test('Check requires usable formats and does not download', async (t) => {
+  const { convert, calls } = loadConverter(t, () => ({ stdout: '{"title":"Local"}\n' }));
+  assert.equal((await convert.metadata(youtube)).title, 'Local');
+  assert.ok(calls[0].includes('--simulate'));
+  assert.ok(!calls[0].includes('--ignore-no-formats-error'));
+});

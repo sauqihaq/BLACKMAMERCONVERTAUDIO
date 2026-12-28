@@ -644,6 +644,25 @@ textarea.input:focus {
   gap: 8px;
 }
 
+.source-help {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid #f6954938;
+  background: #f695490a;
+  font-size: 13px;
+  color: #ffce9a;
+}
+
+.source-help .hint {
+  margin: 4px 0 0;
+  line-height: 1.5;
+}
+
 .progress-head {
   display: flex;
   align-items: center;

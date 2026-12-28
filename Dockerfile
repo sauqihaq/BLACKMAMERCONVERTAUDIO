@@ -1,28 +1,28 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS youtube-build
+WORKDIR /src
+COPY youtube/YouTubeSource.csproj youtube/packages.lock.json ./
+RUN dotnet restore --locked-mode
+COPY youtube/Program.cs ./
+RUN dotnet publish -c Release -r linux-x64 --self-contained true --no-restore -o /out
+
 FROM node:22-bookworm-slim
-
-ARG BGUTIL_VERSION=2.0.2
-
-# ffmpeg + python (yt-dlp) + git + libs needed by the PO-token provider (node-canvas)
+# FFmpeg processes all inputs. yt-dlp is retained for non-YouTube sources.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ffmpeg python3 python3-pip ca-certificates curl git \
-      libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libjpeg62-turbo libgif7 librsvg2-2 \
- && pip3 install --no-cache-dir --break-system-packages -U "yt-dlp[default]" "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}" \
+      ffmpeg python3 python3-pip ca-certificates libicu72 libssl3 libgssapi-krb5-2 zlib1g \
+ && pip3 install --no-cache-dir --break-system-packages -U "yt-dlp[default]" \
  && rm -rf /var/lib/apt/lists/*
 
-# PO-token provider (HTTP server on 127.0.0.1:4416, picked up automatically by the yt-dlp plugin)
-RUN git clone --single-branch --branch ${BGUTIL_VERSION} https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
- && cd /opt/bgutil/server \
- && npm ci \
- && npx tsc
-
+COPY --from=youtube-build /out /opt/youtube
+RUN /opt/youtube/YouTubeSource --version
 WORKDIR /app
 COPY package*.json ./
-RUN npm install --omit=dev
+RUN npm ci --omit=dev
 COPY . .
 RUN chmod +x /app/docker-start.sh
 
 ENV NODE_ENV=production \
+    YOUTUBE_SOURCE_PATH=/opt/youtube/YouTubeSource \
     YTDLP_PATH=/usr/local/bin/yt-dlp \
     FFMPEG_PATH=/usr/bin/ffmpeg \
     FFPROBE_PATH=/usr/bin/ffprobe

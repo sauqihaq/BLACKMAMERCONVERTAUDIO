@@ -10,6 +10,7 @@
     view: 'convert',
     preset: 'default',
     mode: 'url',
+    linkDraft: '',
     job: null,
     jobStream: null,
     library: { albums: [], tracks: [], assets: [], musicSystem: false },
@@ -223,7 +224,7 @@
         <div class="page-head">
           <div>
             <h2>From a link to a Roblox asset</h2>
-            <p>Paste a YouTube or SoundCloud link, or drop an audio file. We convert, split and upload.</p>
+            <p>Paste a link, convert a list of links, or drop your files.</p>
           </div>
           <div class="row">
             <span class="badge">${esc(me.plan.label.en)}</span>
@@ -249,9 +250,10 @@
           <div class="card-head">
             <span class="eyebrow">Source</span>
             <h3>Input</h3>
-            <div class="row row-end">
-              <div class="tabs">
+            <div class="row row-end bms-source-modes">
+              <div class="tabs" role="group" aria-label="Audio source">
                 <button class="tab${state.mode === 'url' ? ' is-active' : ''}" type="button" data-mode="url">Paste link</button>
+                <button class="tab${state.mode === 'links' ? ' is-active' : ''}" type="button" data-mode="links">Bulk links</button>
                 <button class="tab${state.mode === 'file' ? ' is-active' : ''}" type="button" data-mode="file">Drop file</button>
               </div>
             </div>
@@ -270,6 +272,19 @@
                 </div>
                 <button class="btn btn-sm btn-outline" id="choose-audio" type="button">Pilih file audio</button>
               </div>
+            </div>
+
+            <div id="source-links" ${state.mode === 'links' ? '' : 'hidden'}>
+              <div class="row">
+                <label for="bulk-urls">One link per line</label>
+                <span id="bulk-link-count" class="row-end" aria-live="polite"></span>
+                <button class="btn btn-ghost btn-sm" type="button" id="bulk-clear">Clear</button>
+              </div>
+              <textarea class="input" id="bulk-urls" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off"
+                placeholder="https://youtu.be/…&#10;https://soundcloud.com/artist/track&#10;https://media.example.com/audio.mp3"
+                aria-describedby="bulk-guide bulk-feedback"></textarea>
+              <p class="hint" id="bulk-guide">YouTube, SoundCloud or direct HTTPS media links. Only use audio you own or have permission to convert.</p>
+              <p class="hint" id="bulk-feedback" role="status" hidden></p>
             </div>
 
             <div id="source-file" ${state.mode === 'file' ? '' : 'hidden'}>
@@ -294,7 +309,7 @@
               </label>
               <button class="btn row-end" type="button" id="convert-btn" ${outOfQuota ? 'disabled' : ''}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="m12 5 7 7-7 7"></path></svg>
-                Convert
+                <span id="convert-label">Convert</span>
               </button>
             </div>
           </div>
@@ -336,6 +351,10 @@
     if (window.BMSBulk) window.BMSBulk.mount();
 
     const urlInput = $('#url-input');
+    const linksInput = $('#bulk-urls');
+    const clearLinks = $('#bulk-clear');
+    const bulk = window.BMSBulk;
+    linksInput.value = state.linkDraft;
     const fileInput = $('#file-input');
     const detectBtn = $('#detect-btn');
     const convertBtn = $('#convert-btn');
@@ -346,11 +365,64 @@
     let countdown;
 
     function refreshControls() {
+      if (!convertBtn.isConnected) return;
       const paused = state.mode === 'url' && resumeAt > Date.now();
-      detectBtn.disabled = checking || converting || paused;
-      convertBtn.disabled = checking || converting || paused || outOfQuota ||
+      const busy = checking || converting || Boolean(bulk?.isRunning());
+      const invalidBatch = state.mode === 'links' && !previewLinks();
+      if (state.mode !== 'links') $('#convert-label').textContent = 'Convert';
+      linksInput.readOnly = busy;
+      clearLinks.disabled = busy || !linksInput.value;
+      detectBtn.disabled = busy || paused;
+      const retryBtn = $('#bulk-retry-btn');
+      if (retryBtn) retryBtn.disabled = busy || bulk.retryPending();
+      convertBtn.disabled = busy || invalidBatch || paused || outOfQuota ||
         (state.me.quota.left !== null && state.me.quota.left <= 0);
     }
+
+    function previewLinks() {
+      const feedback = $('#bulk-feedback');
+      if (!bulk?.parseLinks) {
+        feedback.hidden = false;
+        feedback.textContent = 'Reload the dashboard to use bulk links.';
+        return false;
+      }
+      const { links, invalid, duplicates, limit } = bulk.parseLinks(linksInput.value);
+      const count = links.length;
+      const allowed = Math.min(limit, state.me.quota.left ?? limit);
+      const notes = [];
+      if (duplicates) notes.push(`${duplicates} duplicate${duplicates === 1 ? '' : 's'} ignored.`);
+      if (invalid.length) {
+        const rows = invalid.slice(0, 8).join(', ') + (invalid.length > 8 ? '…' : '');
+        notes.push(`Skipping invalid line${invalid.length === 1 ? '' : 's'} ${rows}.`);
+      }
+      if (count > allowed) notes.push(allowed < limit ? `Only ${allowed} conversions left today.` : `Use at most ${limit} links per batch.`);
+      $('#bulk-link-count').textContent = `${count} / ${allowed} links`;
+      $('#convert-label').textContent = count ? `Convert ${count} link${count > 1 ? 's' : ''}` : 'Convert links';
+      feedback.hidden = !notes.length;
+      feedback.textContent = notes.join(' ');
+      linksInput.setAttribute('aria-invalid', String(count > allowed || (!count && invalid.length > 0)));
+      return count > 0 && count <= allowed;
+    }
+
+    convertBtn.addEventListener('bulkchange', refreshControls);
+    linksInput.addEventListener('input', () => {
+      state.linkDraft = linksInput.value;
+      refreshControls();
+    });
+    clearLinks.addEventListener('click', () => {
+      state.linkDraft = linksInput.value = '';
+      refreshControls();
+      linksInput.focus();
+    });
+    urlInput.addEventListener('paste', (event) => {
+      const pasted = event.clipboardData?.getData('text/plain') || '';
+      if (urlInput.readOnly || pasted.trim().split(/\r?\n/).filter(s => s.trim()).length < 2) return;
+      event.preventDefault();
+      if (checking || converting || bulk?.isRunning()) return toast('Wait for the current conversion to finish.', 'error');
+      state.linkDraft = linksInput.value = [linksInput.value.trim(), pasted.trim()].filter(Boolean).join('\n');
+      $('[data-mode="links"]').click();
+      linksInput.focus();
+    });
 
     function clearHelp() {
       clearInterval(countdown);
@@ -396,14 +468,20 @@
     });
 
     $$('[data-mode]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.mode === state.mode));
       btn.addEventListener('click', () => {
         state.mode = btn.dataset.mode;
-        $$('[data-mode]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        $$('[data-mode]').forEach((b) => {
+          b.classList.toggle('is-active', b === btn);
+          b.setAttribute('aria-pressed', String(b === btn));
+        });
         $('#source-url').hidden = state.mode !== 'url';
+        $('#source-links').hidden = state.mode !== 'links';
         $('#source-file').hidden = state.mode !== 'file';
         refreshControls();
       });
     });
+    refreshControls();
 
     $$('[data-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -470,12 +548,14 @@
       urlInput.readOnly = fromLink;
 
       try {
-        if (state.mode === 'file' && fileInput.files.length > 1) {
-          if (!window.BMSBulk) throw new Error('Bulk converter is unavailable. Reload this page.');
+        if (state.mode === 'links' || (state.mode === 'file' && fileInput.files.length > 1)) {
+          if (!bulk) throw new Error('Bulk converter is unavailable. Reload this page.');
           try {
-            await window.BMSBulk.start(Array.from(fileInput.files), {
+            const settings = {
               api, toast, paintUser, me: state.me, preset: state.preset, normalize: $('#normalize').checked
-            });
+            };
+            if (state.mode === 'links') await bulk.startLinks(linksInput.value, settings);
+            else await bulk.start(Array.from(fileInput.files), settings);
           } finally {
             converting = false;
             refreshControls();

@@ -1,4 +1,25 @@
 /* Lightweight dark/red batch queue in the BLACKMAMERSTUDIO workspace. */
+#source-links { min-width: 0; }
+#source-links label { font: 600 14px var(--font-heading); }
+#bulk-link-count { font: 600 11px var(--font-mono); color: #efadbb; }
+body.app #bulk-urls {
+  display: block; min-height: 140px; margin: 8px 0; padding: 13px 15px;
+  font: 13px/1.75 var(--font-mono, monospace); overflow-wrap: anywhere;
+}
+body.app #bulk-urls[aria-invalid="true"] { border-color: #f87979; }
+#source-links p { margin: 6px 0 0; line-height: 1.55; }
+body.app #bulk-feedback { color: #ffca92; }
+.bms-bulk-status.is-skipped { color: #ffc07a; }
+.bms-bulk-card { scroll-margin-block: 100px 20px; }
+@media (max-width: 600px) {
+  .bms-source-modes { width: 100%; }
+  .bms-source-modes .tabs { display: grid; width: 100%; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  body.app .bms-source-modes .tab { padding: 10px 2px; font-size: 12px; }
+  #source-links .row { gap: 5px; }
+  #source-links label { font-size: 12px; }
+  #bulk-clear { padding-inline: 5px; }
+  #bulk-link-count { font-size: 10px; }
+}
 .bms-bulk-card { margin-top: 18px; border-color: rgba(249, 61, 86, .25); }
 .bms-bulk-card .card-head { flex-wrap: wrap; }
 .bms-bulk-top, .bms-bulk-item-head, .bms-bulk-actions {

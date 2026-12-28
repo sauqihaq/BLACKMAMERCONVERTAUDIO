@@ -10,18 +10,18 @@ const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 
-function loadConverter(t, respond) {
+function loadConverter(t, respond, worker = '') {
   const calls = [];
   const original = childProcess.spawn;
   const env = process.env;
-  process.env = { ...env, YTDLP_COOKIES: '', YTDLP_COOKIES_FILE: '', YTDLP_EXTRA_ARGS: '' };
-  childProcess.spawn = (_, args) => {
+  process.env = { ...env, YTDLP_COOKIES: '', YTDLP_COOKIES_FILE: '', YTDLP_EXTRA_ARGS: '', YOUTUBE_SOURCE_PATH: worker };
+  childProcess.spawn = (bin, args, options) => {
     calls.push(args);
     const child = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
     process.nextTick(() => {
-      const { stdout = '', stderr = '', code = 0 } = respond(args);
+      const { stdout = '', stderr = '', code = 0 } = respond(args, bin, options);
       child.stdout.end(stdout);
       child.stderr.end(stderr);
       child.emit('close', code);
@@ -40,6 +40,39 @@ function loadConverter(t, respond) {
 }
 
 const youtube = 'https://youtu.be/test-fixture';
+
+test('YoutubeExplode receives just the video ID, no share parameters or server credentials', async (t) => {
+  const worker = 'fixture-worker';
+  const { convert, calls } = loadConverter(t, (args, bin, options) => {
+    assert.equal(bin, worker);
+    assert.deepEqual(args, ['abcDEF12345']);
+    assert.equal(options.env.YTDLP_COOKIES, undefined);
+    assert.equal(options.env.ADMIN_PASSWORD, undefined);
+    return { stdout: JSON.stringify({ title: 'Fixture', duration: 12 }) };
+  }, worker);
+  for (const url of ['https://youtu.be/abcDEF12345?si=private', 'https://youtube.com/watch?v=abcDEF12345',
+    'https://www.youtube.com/shorts/abcDEF12345']) {
+    assert.equal((await convert.metadata(url)).durationSec, 12);
+  }
+  await assert.rejects(convert.metadata('https://youtube.com/playlist?list=none'), {code: 'SOURCE_INVALID_URL'});
+  assert.equal(calls.length, 3);
+});
+
+test('YoutubeExplode stops after 429, without retry or fallback, and leaves other sources available', async (t) => {
+  const { convert, calls } = loadConverter(t, (args, bin) => {
+    if (bin === 'fixture-worker') {
+      assert.deepEqual(args, ['abcDEF12345', path.resolve('.')]);
+      return {code: 1, stderr: 'HTTP 429'};
+    }
+    assert.equal(args.at(-1), 'https://soundcloud.com/example/test');
+    return {stdout: '{"title":"Fixture"}'};
+  }, 'fixture-worker');
+  await assert.rejects(convert.extract('https://youtu.be/abcDEF12345', '.'), {code:'YT_RATE_LIMIT'});
+  await assert.rejects(convert.metadata('https://youtu.be/abcDEF12345'), {code:'YT_RATE_LIMIT'});
+  assert.equal(calls.length, 1);
+  assert.equal((await convert.metadata('https://soundcloud.com/example/test')).title, 'Fixture');
+  assert.equal(calls.length, 2);
+});
 
 test('429 warning wins over the final verification error and pauses only YouTube', async (t) => {
   const { convert, calls } = loadConverter(t, () => ({

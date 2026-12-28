@@ -2,6 +2,21 @@
 
 Website premium dark/red/silver yang sudah diubah langsung dari proyek ZIP yang kamu kirim. Logo utama menggunakan gambar yang kamu kirim. Landing page **Indonesia + Inggris**, dashboard, checkout, halaman legal, dan backend Node.js ada dalam satu folder.
 
+## Konversi banyak link
+
+Di **Convert → Bulk links**, tempel satu link per baris untuk audio yang boleh kamu gunakan. Bisa juga langsung tempel beberapa baris di kolom **Paste link**. Pilih preset dan normalisasi, lalu periksa jumlah link sebelum menekan **Convert**.
+
+- Maksimal 50 link unik, tetap mengikuti kuota akun. Gunakan URL satu video YouTube, trek SoundCloud, atau link HTTPS langsung ke file media. Baris kosong, duplikat dan link yang tidak valid dilewati.
+- Biarkan tab tetap terbuka. Antrean berjalan di browser satu per satu dan akan hilang jika tab dimuat ulang. Tombol **Stop after current item** menyelesaikan item aktif. **Retry unfinished links** menggunakan pengaturan batch awal dan mempertahankan hasil yang sudah selesai.
+- Saat sumber membatasi akses atau meminta verifikasi, item berikutnya dari sumber itu dilewati. Sumber lain tetap diproses. Jeda aplikasi tidak menjamin sumber sudah membuka akses.
+- Unduh per file atau gunakan **Download all as ZIP** untuk total hasil hingga 180 MB.
+
+## Mesin YouTube
+
+Docker Linux x64 membangun program C# dengan .NET 10 dan [YoutubeExplode](https://github.com/Tyrrrz/YoutubeExplode). `YOUTUBE_SOURCE_PATH` menunjuk ke program tersebut. YouTube tidak memakai cookie akun, proxy atau layanan lain sebagai cadangan jika akses ditolak. SoundCloud dan file dari URL lain tetap memakai yt-dlp. FFmpeg membuat hasil OGG.
+
+Untuk memakai mesin C# di Windows dengan .NET 10 SDK, jalankan `dotnet build youtube/YouTubeSource.csproj -c Release` lalu isi `YOUTUBE_SOURCE_PATH` dengan lokasi absolut `youtube/bin/Release/net10.0/YouTubeSource.exe` sebelum menjalankan Node. Jika variabel ini kosong, instalasi lokal tetap memakai yt-dlp. Jalankan `node --test` untuk menguji antrean dan penanganan error tanpa mengambil media eksternal.
+
 ## Jalankan di Windows
 
 1. Install **Node.js LTS** (minimal Node 18), FFmpeg + ffprobe, dan yt-dlp jika ingin konversi link YouTube/SoundCloud.

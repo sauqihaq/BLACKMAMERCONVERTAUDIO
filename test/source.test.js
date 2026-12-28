@@ -41,6 +41,39 @@ function loadConverter(t, respond, worker = '') {
 
 const youtube = 'https://youtu.be/test-fixture';
 
+test('worker failures are classified by stage without logging URLs or raw diagnostics', async (t) => {
+  const lines = [];
+  t.mock.method(console, 'error', (...args) => lines.push(args.join(' ')));
+  const url = 'https://youtu.be/abcDEF12345?si=private';
+  let diagnostic;
+  const { convert, calls } = loadConverter(t, () => ({
+    code: 1, stderr: 'private-diagnostic\n' + diagnostic + '\n',
+  }), 'fixture-worker');
+  const cases = [
+    ['metadata VERIFICATION 200', 'SOURCE_VERIFICATION'],
+    ['metadata WATCH_PAGE 200', 'SOURCE_METADATA'],
+    ['metadata FIELDS 200', 'SOURCE_METADATA'],
+    ['metadata DNS 0', 'SOURCE_NETWORK'],
+    ['metadata TLS 0', 'SOURCE_NETWORK'],
+    ['metadata VIDEO_UNAVAILABLE 200', 'SOURCE_VIDEO_UNAVAILABLE'],
+    ['metadata TIMEOUT 0', 'SOURCE_TIMEOUT'],
+    ['manifest FORBIDDEN 403', 'SOURCE_FORBIDDEN'],
+    ['manifest NO_AUDIO 200', 'SOURCE_NO_AUDIO'],
+    ['manifest UNPLAYABLE 200', 'SOURCE_UNPLAYABLE'],
+    ['manifest PARSE 200', 'SOURCE_STREAM'],
+    ['transfer IO 200', 'SOURCE_RUNTIME'],
+    ['transfer RATE_LIMIT 429', 'YT_RATE_LIMIT'],
+  ];
+  for (const [detail, code] of cases) {
+    diagnostic = 'YTERR ' + detail;
+    await assert.rejects(detail.startsWith('metadata') ? convert.metadata(url) : convert.extract(url, '.'), {code});
+    assert.match(lines.at(-1), new RegExp('stage=' + detail.split(' ')[0] + ' .*code=' + code));
+  }
+  await assert.rejects(convert.metadata(url), {code: 'YT_RATE_LIMIT'});
+  assert.equal(calls.length, cases.length);
+  assert.doesNotMatch(lines.join(' '), /private|abcDEF12345|youtu\.be/);
+});
+
 test('YoutubeExplode receives just the video ID, no share parameters or server credentials', async (t) => {
   const worker = 'fixture-worker';
   const { convert, calls } = loadConverter(t, (args, bin, options) => {

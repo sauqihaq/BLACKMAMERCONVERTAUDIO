@@ -1,7 +1,9 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using YoutubeExplode;
+using YoutubeExplode.Exceptions;
 using YoutubeExplode.Videos;
 using YoutubeExplode.Videos.Streams;
 
@@ -22,19 +24,22 @@ var token = deadline.Token;
 using var handler = new SourceHandler();
 using var http = new HttpClient(handler);
 using var client = new YoutubeClient(http);
+var stage = "metadata";
 try
 {
     var video = await client.Videos.GetAsync(id, token);
     string? filepath = null;
     if (downloading)
     {
+        stage = "manifest";
         var manifest = await client.Videos.Streams.GetManifestAsync(id, token);
         var track = manifest.GetAudioOnlyStreams().GetWithHighestBitrate();
         if (track is null)
-            return Fail("NO_AUDIO");
+            return Failure("NO_AUDIO");
         if (track.Size.Bytes > 250L * 1024 * 1024)
-            return Fail("TOO_LARGE");
+            return Failure("TOO_LARGE");
 
+        stage = "transfer";
         filepath = Path.Combine(args[1], "source.media");
         await client.Videos.Streams.DownloadAsync(track, filepath, new TransferProgress(), token);
     }
@@ -51,19 +56,31 @@ try
 }
 catch (Exception e)
 {
-    // Never forward response bodies, media URLs or account information to the UI.
-    if (handler.Blocked == HttpStatusCode.TooManyRequests)
-        return Fail("HTTP 429");
-    if (handler.Blocked == HttpStatusCode.Forbidden)
-        return Fail("HTTP 403");
-    if (handler.Blocked == HttpStatusCode.Unauthorized ||
-        e.Message.Contains("sign in", StringComparison.OrdinalIgnoreCase) ||
-        e.Message.Contains("not a bot", StringComparison.OrdinalIgnoreCase))
-        return Fail("LOGIN REQUIRED");
-    if (e is OperationCanceledException)
-        return Fail("TIMED OUT");
-    return Fail("UNAVAILABLE");
+    // Only emit known categories. Exceptions can contain URLs or response bodies.
+    if (handler.Blocked is { } reason) return Failure(reason);
+    return Failure(e switch
+    {
+        RequestLimitExceededException => "RATE_LIMIT",
+        OperationCanceledException => "TIMEOUT",
+        HttpRequestException { HttpRequestError: HttpRequestError.NameResolutionError } => "DNS",
+        HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => "TLS",
+        HttpRequestException { StatusCode: not null } => "HTTP",
+        HttpRequestException => "NETWORK",
+        _ when e.Message.Contains("sign in", StringComparison.OrdinalIgnoreCase) ||
+               e.Message.Contains("not a bot", StringComparison.OrdinalIgnoreCase) => "VERIFICATION",
+        VideoRequiresPurchaseException => "RESTRICTED",
+        VideoUnavailableException => "VIDEO_UNAVAILABLE",
+        VideoUnplayableException => "UNPLAYABLE",
+        YoutubeExplodeException when e.Message.Contains("watch page", StringComparison.OrdinalIgnoreCase) => "WATCH_PAGE",
+        YoutubeExplodeException when e.Message.Contains("Failed to extract", StringComparison.OrdinalIgnoreCase) => "FIELDS",
+        JsonException or FormatException => "PARSE",
+        YoutubeExplodeException => "EXTRACTOR",
+        IOException or UnauthorizedAccessException => "IO",
+        _ => "RUNTIME"
+    });
 }
+
+int Failure(string code) => Fail($"YTERR {stage} {code} {handler.LastStatus}");
 
 static int Fail(string code)
 {
@@ -73,22 +90,45 @@ static int Fail(string code)
 
 sealed class SourceHandler : DelegatingHandler
 {
-    public HttpStatusCode? Blocked { get; private set; }
+    public string? Blocked { get; private set; }
+    public int LastStatus { get; private set; }
+    // The watch page can require sign-in even when the HTTP response is 200.
+    // Detect the player status before the library turns it into missing fields.
+    private static readonly Regex LoginStatus = new(
+        @"""playabilityStatus""\s*:\s*\{\s*""status""\s*:\s*""LOGIN_REQUIRED""",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
     public SourceHandler() : base(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All }) { }
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
-        if (Blocked.HasValue)
+        if (Blocked != null)
             throw new InvalidOperationException("Source declined request");
+        LastStatus = 0;
         var response = await base.SendAsync(request, token);
-        if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.Forbidden or HttpStatusCode.Unauthorized)
+        LastStatus = (int)response.StatusCode;
+        try
         {
-            Blocked = response.StatusCode;
-            response.Dispose();
-            throw new InvalidOperationException("Source declined request");
+            Blocked = response.StatusCode switch
+            {
+                HttpStatusCode.TooManyRequests => "RATE_LIMIT",
+                HttpStatusCode.Forbidden => "FORBIDDEN",
+                HttpStatusCode.Unauthorized => "VERIFICATION",
+                _ => null
+            };
+            if (response.StatusCode == HttpStatusCode.OK &&
+                request.RequestUri?.AbsolutePath is "/watch" or "/youtubei/v1/player" &&
+                LoginStatus.IsMatch(await response.Content.ReadAsStringAsync(token)))
+                Blocked = "VERIFICATION";
+            if (Blocked != null)
+                throw new InvalidOperationException("Source declined request");
+            return response;
         }
-        return response;
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
     }
 }
 

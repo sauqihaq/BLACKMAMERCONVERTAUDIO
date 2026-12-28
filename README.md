@@ -9,6 +9,7 @@ Di **Convert → Bulk links**, tempel satu link per baris untuk audio yang boleh
 - Maksimal 50 link unik, tetap mengikuti kuota akun. Gunakan URL satu video YouTube, trek SoundCloud, atau link HTTPS langsung ke file media. Baris kosong, duplikat dan link yang tidak valid dilewati.
 - Biarkan tab tetap terbuka. Antrean berjalan di browser satu per satu dan akan hilang jika tab dimuat ulang. Tombol **Stop after current item** menyelesaikan item aktif. **Retry unfinished links** menggunakan pengaturan batch awal dan mempertahankan hasil yang sudah selesai.
 - Saat sumber membatasi akses atau meminta verifikasi, item berikutnya dari sumber itu dilewati. Sumber lain tetap diproses. Jeda aplikasi tidak menjamin sumber sudah membuka akses.
+- Setelah antrean selesai, klik **Pilih file audio** pada baris gagal atau dilewati untuk langsung memproses file milikmu dengan pengaturan yang sama. Hasilnya ikut masuk ke ZIP tanpa mengulang link lain.
 - Unduh per file atau gunakan **Download all as ZIP** untuk total hasil hingga 180 MB.
 
 ## Mesin YouTube

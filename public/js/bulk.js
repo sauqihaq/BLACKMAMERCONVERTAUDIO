@@ -2,62 +2,13 @@
 (function () {
   'use strict';
 
-  var MAX_FILES = 50;
+  var {parseLinks, extensions: EXTENSIONS, limit: MAX_FILES} = window.BMSMediaLinks;
   var MAX_ZIP_BYTES = 180 * 1024 * 1024;
-  var EXTENSIONS = /\.(mp3|wav|flac|m4a|ogg|aac|opus|wma|aiff|aif|mp4|webm)$/i;
   var batch = { items: [], running: false, stop: false };
   var context = null;
-
-  // Parse locally so previewing a long list never sends a burst of metadata requests.
-  function parseLink(raw) {
-    if (!/^https?:\/\//i.test(raw) || /[\s\\]/.test(raw) || raw.length > 4096) return null;
-    var url;
-    try { url = new URL(raw); } catch { return null; }
-    if (url.username || url.password || url.port) return null;
-    url.hash = '';
-    var host = url.hostname.toLowerCase().replace(/^www\./, '');
-    var path = url.pathname.replace(/\/+$/, '');
-    var parts = path.split('/').slice(1);
-    var provider, key, name;
-    if (/^(?:(?:m|music)\.)?youtube\.com$/.test(host) || host === 'youtu.be' || host === 'youtube-nocookie.com') {
-      var id = host === 'youtu.be' ? parts[0] : path === '/watch' ? url.searchParams.get('v')
-        : /^(shorts|embed|live)$/.test(parts[0]) ? parts[1] : '';
-      if (!id || !/^[\w-]{11}$/.test(id)) return null;
-      provider = 'YouTube';
-      key = 'yt:' + id;
-      name = 'youtu.be/' + id;
-    } else if (/^(?:m\.|on\.)?soundcloud\.com$/.test(host) || host === 'snd.sc') {
-      var share = host === 'on.soundcloud.com' || host === 'snd.sc';
-      if (!parts[0] || (!share && (!parts[1] || parts[1] === 'sets'))) return null;
-      provider = 'SoundCloud';
-      name = host.replace(/^m\./, '') + path;
-      key = 'sc:' + name;
-    } else if (url.protocol === 'https:' && EXTENSIONS.test(path) &&
-        /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$/i.test(host) &&
-        !/\.(localhost|local|internal|lan|home|corp|arpa)$/i.test(host)) {
-      // Keep signed media URLs intact for conversion, but never show their query in results.
-      provider = host;
-      name = host + '/' + parts[parts.length - 1];
-      key = url.href;
-    } else return null;
-    return { url: url.href, name: name, provider: provider, key: key };
-  }
-
-  function parseLinks(text) {
-    var result = { links: [], duplicates: 0, invalid: [], limit: MAX_FILES };
-    var seen = new Set();
-    text.split(/\r\n?|\n/).forEach(function (line, index) {
-      var raw = line.trim();
-      if (!raw) return;
-      var parsed = parseLink(raw);
-      if (!parsed) { result.invalid.push(index + 1); return; }
-      if (seen.has(parsed.key)) { result.duplicates++; return; }
-      seen.add(parsed.key);
-      result.links.push(parsed);
-    });
-    return result;
-  }
-
+  var API = '/api/bot-blackmamermp3/batches';
+  var sending = false;
+  var initialized = false;
   function el(id) { return document.getElementById(id); }
   function escapeHtml(value) {
     return String(value == null ? '' : value).replace(/&/g, '&amp;')
@@ -94,10 +45,18 @@
               '<span class="hint" id="bulk-zip-note">Each completed file can also be downloaded separately.</span></div>' +
           '</div></section>'
       );
-      el('bulk-stop-btn').addEventListener('click', function () {
+      el('bulk-stop-btn').addEventListener('click', async function () {
         batch.stop = true;
         el('bulk-stop-btn').disabled = true;
         render();
+        if (!batch.links) return;
+        try {
+          await context.api(API + '/' + batch.id + '/stop', {method:'POST', body:{}});
+        } catch (error) {
+          batch.stop = false;
+          render();
+          context.toast(error.message, 'error');
+        }
       });
       el('bulk-zip-btn').addEventListener('click', downloadZip);
       el('bulk-retry-btn').addEventListener('click', retryLinks);
@@ -123,11 +82,13 @@
       return sum + (['done', 'error', 'skipped'].includes(item.status) ? 100 : (item.percent || 0));
     }, 0) / batch.items.length;
 
-    el('bulk-heading').textContent = batch.links ? 'Bulk links' : 'Bulk Audio Converter';
+    el('bulk-heading').textContent = batch.links ? 'Server queue · ' + batch.format.toUpperCase() : 'Bulk Audio Converter';
     el('bulk-summary').textContent = done + ' successful · ' + failed + ' failed' + (skipped ? ' · ' + skipped + ' skipped' : '');
     el('bulk-count').textContent = completed + ' / ' + batch.items.length + ' processed';
     el('bulk-message').textContent = batch.running
-      ? (batch.stop ? 'Stopping after the current conversion…' : 'Converting in order. Keep this tab open.')
+      ? (batch.stop ? 'Stopping after the current conversion…' : batch.links
+          ? 'Processing on the server. Reopen Convert to check your queue.'
+          : 'Uploading files in order. Keep this tab open.')
       : (batch.stop ? 'Batch stopped.' : 'Batch finished.') + (done ? ' Your downloads are ready below.' : '');
     el('bulk-progress').style.width = Math.max(0, Math.min(100, progress)) + '%';
 
@@ -141,7 +102,7 @@
           '" download="' + escapeHtml(part.fileName) + '">Download ' +
           (item.parts.length > 1 ? 'part ' + part.index : 'audio') + '</a>';
       }).join('');
-      if (batch.links && !batch.running && item.url && ['error', 'skipped'].includes(item.status)) {
+      if (batch.links && !batch.running && ['error', 'skipped'].includes(item.status)) {
         links = '<button type="button" class="btn btn-outline btn-sm" data-replace-link="' + index +
           '" aria-label="Pilih file audio untuk link ' + (index + 1) + '">Pilih file audio</button>';
       }
@@ -163,7 +124,7 @@
     if (!retry.hidden) updateRetryTimer();
     else if (!batch.running) clearInterval(retryTimer);
     el('bulk-stop-btn').hidden = !batch.running;
-    el('bulk-stop-btn').disabled = batch.stop;
+    el('bulk-stop-btn').disabled = batch.stop || sending;
     el('bulk-zip-note').textContent = done
       ? done + ' converted · ' + partsOfFinishedJobs().length + ' audio output files ready'
       : 'Each converted file will have its own download link.';
@@ -235,16 +196,26 @@
       return;
     }
     validateFiles(files, settings);
-    return begin(files.map(function (file) {
-      return { file: file, name: file.name, size: file.size };
-    }), settings, false);
+    checkQuota(files.length, settings);
+    clearInterval(retryTimer);
+    context = settings;
+    batch = { links:false, running:false, stop:false, retryAt:0, items:files.map(function (file) {
+      return { file:file, name:file.name, size:file.size, status:'queued', parts:[] };
+    }) };
+    return runFileQueue();
   }
 
   function startLinks(text, settings) {
     var list = parseLinks(text);
     if (!list.links.length) throw new Error('Paste a valid link first.');
     if (list.links.length > MAX_FILES) throw new Error('Use up to ' + MAX_FILES + ' links per batch.');
-    return begin(list.links, settings, true);
+    checkQuota(list.links.length, settings);
+    if (batch.running || sending) throw new Error('A bulk conversion is already running.');
+    context = settings;
+    return sendBatch(API, {
+      urls: list.links.map(function (item) { return item.url; }),
+      preset:settings.preset, normalize:settings.normalize, format:settings.format || 'ogg'
+    });
   }
 
   var retryTimer;
@@ -255,57 +226,100 @@
     }
   }
 
-  function begin(items, settings, links) {
-    if (batch.running) throw new Error('A bulk conversion is already running.');
-    checkQuota(items.length, settings);
+  function applySnapshot(data) {
     clearInterval(retryTimer);
-    context = settings;
-    batch = { links: links, items: items, running: false, stop: false, retryAt: 0 };
-    return runQueue();
+    batch = Object.assign({}, data, {links:true, retryAt: data.retryAfter ? Date.now() + data.retryAfter * 1000 : 0});
+    if (context.me.quota.left !== data.quotaLeft) {
+      context.me.quota.left = data.quotaLeft;
+      context.paintUser();
+      if (el('bms-stat-quota')) el('bms-stat-quota').textContent = data.quotaLeft ?? '∞';
+    }
+    render();
+    if (!batch.running && batch.retryAt > Date.now()) retryTimer = setInterval(updateRetryTimer, 1000);
+    syncControls();
   }
 
-  async function retryLinks() {
-    if (batch.running || !batch.links || Date.now() < batch.retryAt) return;
-    try {
-      checkQuota(batch.items.filter(function (item) { return item.status !== 'done'; }).length, context);
-      await runQueue();
-    } catch (error) {
-      context.toast(error.message, 'error');
+  async function track(data, scroll) {
+    applySnapshot(data);
+    if (scroll || data.running) el('bulk-card')?.scrollIntoView?.({block:'nearest'});
+    var failures = 0;
+    while (batch.running) {
+      await new Promise(function (resolve) { setTimeout(resolve, 1500); });
+      try {
+        var response = await context.api(API + '/' + data.id);
+        applySnapshot(response.batch);
+        failures = 0;
+      } catch (error) {
+        if (++failures < 4 && ![401,403,404].includes(error.status)) continue;
+        batch = {items:[],running:false};
+        initialized = false;
+        render();
+        syncControls();
+        throw new Error(error.status === 404 ? 'Queue expired or server restarted.' : 'Refresh Convert to reconnect to the server queue.');
+      }
+    }
+    if (scroll || data.running) {
+      var done = batch.items.filter(function (row) { return row.status === 'done'; }).length;
+      context.toast(done + '/' + batch.items.length + ' links converted.', done === batch.items.length ? 'success' : 'error');
     }
   }
 
+  // No URLs, credentials or job handles are kept in localStorage. The API
+  // restores the latest batch for this account, even on a different browser.
+  async function restore(settings) {
+    if (initialized || batch.items.length || sending) return;
+    initialized = true;
+    try {
+      var response = await settings.api(API + '/latest');
+      if (!response.batch || batch.items.length || sending) return;
+      context = settings;
+      await track(response.batch, false);
+    } catch (error) {
+      initialized = false;
+      settings.toast(error.message, 'error');
+    }
+  }
+
+  async function sendBatch(path, body) {
+    if (sending || batch.running) return;
+    sending = true;
+    syncControls();
+    var response;
+    try {
+      response = await context.api(path, { method:'POST', body:body });
+    } finally {
+      sending = false;
+      syncControls();
+    }
+    await track(response.batch, true);
+  }
+
+  async function retryLinks() {
+    if (sending || batch.running || !batch.links || Date.now() < batch.retryAt) return;
+    try {
+      checkQuota(batch.items.filter(function (item) { return item.status !== 'done'; }).length, context);
+      await sendBatch(API + '/' + batch.id + '/retry', {});
+    } catch (error) { context.toast(error.message, 'error'); }
+  }
+
   function chooseReplacement(item) {
-    if (!item?.url || batch.running || item.status === 'done') return;
+    if (!item || sending || batch.running || item.status === 'done') return;
     var input = document.createElement('input');
     input.type = 'file';
     input.accept = 'audio/*,.mp4,.webm';
     input.onchange = async function () {
       var file = input.files[0];
-      if (!file || batch.running || !batch.items.includes(item) || item.status === 'done') return;
+      if (!file || sending || batch.running || !batch.items.includes(item)) return;
       try {
         validateFiles([file], context);
         checkQuota(1, context);
-        await runQueue({item: item, file: file});
-      } catch (error) {
-        context.toast(error.message, 'error');
-      }
+        var form = new FormData();
+        form.append('file', file);
+        await sendBatch(API + '/' + batch.id + '/items/' + batch.items.indexOf(item) + '/file', form);
+      } catch (error) { context.toast(error.message, 'error'); }
     };
     input.click();
   }
-
-  async function submitItem(item, settings) {
-    if (item.url) {
-      return settings.api('/api/convert', { method: 'POST', body: {
-        url: item.url, preset: settings.preset, normalize: settings.normalize
-      } });
-    }
-    var form = new FormData();
-    form.append('file', item.file);
-    form.append('preset', settings.preset);
-    if (settings.normalize) form.append('normalize', 'true');
-    return settings.api('/api/convert-upload', { method: 'POST', body: form });
-  }
-
   function syncControls() {
     el('convert-btn')?.dispatchEvent(new Event('bulkchange'));
   }
@@ -324,51 +338,39 @@
     }
   }
 
-  async function runQueue(replacement) {
+  // Local files must be uploaded before the server can process them.
+  async function runFileQueue() {
     var settings = context;
-    var blocked = new Map();
-    // A file replacement must not retry other URLs or reset the provider cooldown.
-    var queue = replacement ? [replacement.item] : batch.items;
-    queue.forEach(function (item) {
-      if (item.status !== 'done') Object.assign(item, {status: 'queued', percent: 0, message: '', parts: [], error: ''});
-    });
     batch.running = true;
-    batch.stop = false;
-    if (!replacement) batch.retryAt = 0;
     mount();
     syncControls();
     el('bulk-card')?.scrollIntoView?.({ block: 'nearest' });
     try {
-      for (var i = 0; i < queue.length; i++) {
-        var item = queue[i];
-        if (item.status === 'done') continue;
-        if (batch.stop || blocked.has(item.provider)) {
+      for (var item of batch.items) {
+        if (batch.stop) {
           item.status = 'skipped';
-          item.message = batch.stop ? 'Batch stopped' : blocked.get(item.provider);
+          item.message = 'Batch stopped';
           item.file = null;
-          render();
           continue;
         }
-        var input = replacement ? {file: replacement.file} : item;
-        item.status = input.url ? 'queued' : 'uploading';
+        item.status = 'uploading';
         item.percent = 1;
-        item.message = input.url ? 'Starting conversion' : 'Uploading to converter';
+        item.message = 'Uploading to converter';
         render();
         try {
-          var response = await submitItem(input, settings);
+          var form = new FormData();
+          form.append('file', item.file);
+          form.append('preset', settings.preset);
+          form.append('format', settings.format || 'ogg');
+          if (settings.normalize) form.append('normalize', 'true');
+          var response = await settings.api('/api/convert-upload', {method:'POST', body:form});
           var result = await waitForJob(response.jobId, function (job) {
             item.status = job.stage;
             item.percent = Number(job.percent) || 0;
             item.message = job.message || '';
-            if (input.url && job.meta?.title) item.name = job.meta.title;
             render();
           });
           item.status = 'done';
-          if (replacement) {
-            item.name = replacement.file.name;
-            item.provider = 'File upload';
-            item.url = null;
-          }
           item.percent = 100;
           item.message = (result.parts || []).length + ' audio output(s)';
           item.parts = result.parts || [];
@@ -381,21 +383,7 @@
           item.status = 'error';
           item.message = '';
           item.error = error.message || 'Conversion failed.';
-          var data = error.data || {};
-          if (input.url && (error.status === 429 || data.code === 'YT_RATE_LIMIT' || data.code === 'SOURCE_RATE_LIMIT')) {
-            blocked.set(item.provider, 'Source rate limit. Retry later.');
-            batch.retryAt = Math.max(batch.retryAt, Date.now() + (Number(data.retryAfter) || 60) * 1000);
-          } else if (input.url && data.code === 'SOURCE_VERIFICATION') {
-            blocked.set(item.provider, 'Source requires verification.');
-          } else if (input.url && data.code === 'SOURCE_FORBIDDEN') {
-            blocked.set(item.provider, 'Source denied access.');
-          } else if (input.url && item.provider === 'YouTube' && ['SOURCE_NETWORK', 'SOURCE_RUNTIME'].includes(data.code)) {
-            blocked.set(item.provider, 'YouTube is temporarily unavailable on this server.');
-          }
-          if ([401, 402, 403, 503].includes(error.status) || data.code === 'YTDLP_MISSING' || data.code === 'SOURCE_CONFIG') {
-            batch.stop = true;
-            settings.toast(item.error, 'error');
-          }
+          if ([401,402,403,409,503].includes(error.status)) batch.stop = true;
         }
         item.file = null;
         render();
@@ -403,13 +391,9 @@
     } finally {
       batch.running = false;
       render();
-      clearInterval(retryTimer);
-      if (batch.retryAt > Date.now() && batch.items.some(function (item) { return item.status !== 'done'; })) {
-        retryTimer = setInterval(updateRetryTimer, 1000);
-      } else batch.retryAt = 0;
       syncControls();
       var successful = batch.items.filter(function (item) { return item.status === 'done'; }).length;
-      settings.toast(successful + '/' + batch.items.length + (batch.links ? ' links' : ' files') + ' converted.',
+      settings.toast(successful + '/' + batch.items.length + ' files converted.',
         successful === batch.items.length ? 'success' : 'error');
     }
   }
@@ -512,7 +496,8 @@
 
   window.BMSBulk = {
     start: start, mount: mount, startLinks: startLinks, parseLinks: parseLinks,
-    isRunning: function () { return batch.running; },
+    restore: restore,
+    isRunning: function () { return sending || batch.running; },
     retryPending: function () { return batch.retryAt > Date.now(); }
   };
 }());

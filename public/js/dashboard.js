@@ -9,6 +9,7 @@
     me: null,
     view: 'convert',
     preset: 'default',
+    format: 'ogg',
     mode: 'url',
     linkDraft: '',
     job: null,
@@ -284,6 +285,7 @@
                 placeholder="https://youtu.be/…&#10;https://soundcloud.com/artist/track&#10;https://media.example.com/audio.mp3"
                 aria-describedby="bulk-guide bulk-feedback"></textarea>
               <p class="hint" id="bulk-guide">YouTube, SoundCloud or direct HTTPS media links. Only use audio you own or have permission to convert.</p>
+              <p class="hint">Server queue · Send up to 50 links at once. Reopen Convert to check progress. Download your files promptly, as restarting the server clears the queue and results.</p>
               <p class="hint" id="bulk-feedback" role="status" hidden></p>
             </div>
 
@@ -297,6 +299,13 @@
               <div id="file-name" class="hint" style="margin-top:8px"></div>
             </div>
 
+            <div class="row" style="gap:12px;flex-wrap:wrap">
+              <label for="output-format">Output</label>
+              <select class="input" id="output-format" style="width:auto;max-width:100%">
+                <option value="ogg" ${state.format === 'ogg' ? 'selected' : ''}>OGG · Roblox auto-split</option>
+                <option value="mp3" ${state.format === 'mp3' ? 'selected' : ''}>MP3 · 192 kbps</option>
+              </select>
+            </div>
             <div class="field">
               <label>Speed preset</label>
               <div class="preset-grid" id="preset-grid">${presetsHtml()}</div>
@@ -358,6 +367,11 @@
     const fileInput = $('#file-input');
     const detectBtn = $('#detect-btn');
     const convertBtn = $('#convert-btn');
+    const formatSelect = $('#output-format');
+    formatSelect.addEventListener('change', () => {
+      state.format = formatSelect.value;
+      $('#detect-result').textContent = '';
+    });
     const help = $('#source-help');
     let checking = false;
     let converting = false;
@@ -371,6 +385,7 @@
       const invalidBatch = state.mode === 'links' && !previewLinks();
       if (state.mode !== 'links') $('#convert-label').textContent = 'Convert';
       linksInput.readOnly = busy;
+      formatSelect.disabled = busy;
       clearLinks.disabled = busy || !linksInput.value;
       detectBtn.disabled = busy || paused;
       const retryBtn = $('#bulk-retry-btn');
@@ -405,6 +420,7 @@
     }
 
     convertBtn.addEventListener('bulkchange', refreshControls);
+    bulk?.restore?.({api, toast, paintUser, me:state.me});
     linksInput.addEventListener('input', () => {
       state.linkDraft = linksInput.value;
       refreshControls();
@@ -506,11 +522,11 @@
       clearHelp();
       out.textContent = 'Reading…';
       try {
-        const meta = await api('/api/detect', { method: 'POST', body: { url } });
+        const meta = await api('/api/detect', { method: 'POST', body: { url, format:state.format } });
         if (!out.isConnected || urlInput.value.trim() !== url) return;
         out.innerHTML = `<strong style="color:var(--fg)">${esc(meta.title)}</strong> · ${esc(meta.artist || 'unknown')} · ${esc(
           meta.duration
-        )} · ${meta.estimatedParts} part(s)`;
+        )}` + (meta.estimatedParts ? ` · ${meta.estimatedParts} part(s)` : '');
       } catch (err) {
         if (!out.isConnected || urlInput.value.trim() !== url) return;
         if ((err.status === 429 || err.status === 502) && err.data?.error) showSourceError(err.data);
@@ -552,7 +568,7 @@
           if (!bulk) throw new Error('Bulk converter is unavailable. Reload this page.');
           try {
             const settings = {
-              api, toast, paintUser, me: state.me, preset: state.preset, normalize: $('#normalize').checked
+              api, toast, paintUser, me: state.me, preset: state.preset, format:state.format, normalize: $('#normalize').checked
             };
             if (state.mode === 'links') await bulk.startLinks(linksInput.value, settings);
             else await bulk.start(Array.from(fileInput.files), settings);
@@ -568,7 +584,7 @@
           const url = urlInput.value.trim();
           if (!url) throw new Error('Paste a link first.');
           const res = await api('/api/convert', { method: 'POST', body: {
-            url, preset: state.preset, normalize: $('#normalize').checked
+            url, preset: state.preset, format:state.format, normalize: $('#normalize').checked
           } });
           jobId = res.jobId;
         } else {
@@ -576,6 +592,7 @@
           const form = new FormData();
           form.append('file', fileInput.files[0]);
           form.append('preset', state.preset);
+          form.append('format', state.format);
           if ($('#normalize').checked) form.append('normalize', 'true');
           const res = await api('/api/convert-upload', { method: 'POST', body: form });
           jobId = res.jobId;
@@ -602,7 +619,8 @@
       $('#parts-wrap').hidden = true;
       card.hidden = false;
 
-      const stages = [fromLink ? 'downloading' : 'reading', 'probing', 'converting', 'splitting', 'done'];
+      const stages = [fromLink ? 'downloading' : 'reading', 'probing', 'converting',
+        ...(state.format === 'mp3' ? [] : ['splitting']), 'done'];
       const labels = {
         reading: 'Reading file',
         probing: 'Analysing audio',
@@ -719,7 +737,10 @@
           </tbody>
         </table>`;
 
-      $('#upload-parts-btn').addEventListener('click', async () => {
+      $('#upload-parts-btn').hidden = parts.some(p => p.fileName.endsWith('.mp3'));
+      $('#upload-parts-btn').disabled = false;
+      $('#upload-parts-btn').textContent = 'Upload all to Roblox';
+      $('#upload-parts-btn').onclick = async () => {
         if (!state.me.roblox || !state.me.roblox.linked) {
           toast('Link your Roblox account first.', 'error');
           location.hash = '#/roblox';
@@ -741,7 +762,7 @@
           btn.disabled = false;
           btn.textContent = 'Upload all to Roblox';
         }
-      });
+      };
     }
   }
 

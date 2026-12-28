@@ -25,6 +25,10 @@ const vault = require('./lib/crypto').createVault(config.keySecret);
 const convert = require('./lib/convert');
 const roblox = require('./lib/roblox');
 const accounts = require('./lib/accounts');
+const bot = require('./lib/bot-blackmamermp3');
+const { parseLink } = require('./public/js/media-links');
+const directMedia = require('./lib/direct-media');
+const queue = bot.createQueue();
 
 const app = express();
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -109,6 +113,15 @@ function bumpUsage(userId) {
 
 const jobs = new Map();
 const streams = new Map(); // jobId -> Set<res>
+const fileOwners = new Map();
+
+function keepOutput(name, owner) {
+  fileOwners.set(name, owner);
+  setTimeout(() => {
+    fileOwners.delete(name);
+    fsp.rm(path.join(OUT_DIR, name), {force:true}).catch(() => {});
+  }, 2 * 60 * 60 * 1000).unref();
+}
 
 function createJob(user) {
   const job = {
@@ -159,9 +172,9 @@ function setStage(job, stage, message, percent) {
 
 async function runPipeline(job, user, input, options) {
   const workDir = path.join(TMP_DIR, job.id);
-  await fsp.mkdir(workDir, { recursive: true });
-
   try {
+    await fsp.mkdir(workDir, { recursive: true });
+    const format = options.format === 'mp3' ? 'mp3' : 'ogg';
     let sourceFile;
 
     if (input.kind === 'upload') {
@@ -176,34 +189,40 @@ async function runPipeline(job, user, input, options) {
       };
     } else {
       setStage(job, 'downloading', 'Downloading source audio…', 10);
-      const source = await convert.extract(input.url, workDir, (pct, msg) => setStage(job, 'downloading', msg, pct));
+      const read = ['YouTube', 'SoundCloud'].includes(input.provider) ? convert.extract : directMedia.read;
+      const source = await read(input.url, workDir, (pct, msg) => setStage(job, 'downloading', msg, pct));
       sourceFile = source.filePath;
       job.meta = source.meta;
-      job.meta.platform = /soundcloud/i.test(input.url) ? 'soundcloud' : 'youtube';
+      job.meta.platform = input.provider.toLowerCase();
     }
 
     setStage(job, 'probing', 'Analysing audio…', 55);
     const probe = await convert.probe(sourceFile);
     job.meta.durationSec = job.meta.durationSec || probe.durationSec;
 
-    const outputFile = path.join(workDir, `${slug(job.meta.title)}-${job.id.slice(0, 6)}.ogg`);
+    const outputFile = path.join(workDir, 'converted.' + format);
     setStage(job, 'converting', `Converting at ${options.speed}× …`, 62);
 
     const converted = await convert.convert(sourceFile, outputFile, {
+      format,
       speed: options.speed,
       amplify: options.amplify,
       normalize: options.normalize,
     });
 
-    setStage(job, 'splitting', 'Splitting for Roblox…', 82);
-    const parts = await convert.split(converted.filePath, workDir, config.roblox.maxAssetSeconds);
+    let parts = [{index:1, ...converted}];
+    if (format === 'ogg') {
+      setStage(job, 'splitting', 'Splitting for Roblox…', 82);
+      parts = await convert.split(converted.filePath, workDir, config.roblox.maxAssetSeconds);
+    }
 
     setStage(job, 'storing', 'Saving result…', 94);
     const stored = [];
     for (const part of parts) {
-      const fileName = `${slug(job.meta.title)}-${job.id.slice(0, 6)}-p${part.index}.ogg`;
+      const fileName = `${slug(job.meta.title)}-${job.id.slice(0, 12)}-p${part.index}.${format}`;
       const dest = path.join(OUT_DIR, fileName);
       await fsp.copyFile(part.filePath, dest);
+      keepOutput(fileName, user.id);
       stored.push({
         index: part.index,
         fileName,
@@ -239,9 +258,10 @@ async function runPipeline(job, user, input, options) {
     bumpUsage(user.id);
   } catch (err) {
     const sourceFailure = job.stage === 'downloading';
-    job.code = sourceFailure ? err.code || 'SOURCE_UNAVAILABLE' : 'CONVERSION_FAILED';
+    const known = sourceFailure && /^(SOURCE_|YT_|YTDLP_)/.test(err.code || '');
+    job.code = sourceFailure ? (known ? err.code : 'SOURCE_UNAVAILABLE') : 'CONVERSION_FAILED';
     console.error('[pipeline]', job.stage, job.code);
-    job.error = sourceFailure ? err.message : 'Konversi gagal. Periksa format dan isi file audio.';
+    job.error = known ? err.message : 'Konversi gagal. Periksa tautan atau isi file audio.';
     if (err.retryAfter) job.retryAt = Date.now() + err.retryAfter * 1000;
     setStage(job, 'error', job.error);
 
@@ -256,6 +276,7 @@ async function runPipeline(job, user, input, options) {
     setTimeout(() => jobs.delete(job.id), 5 * 60 * 1000).unref();
     fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
     if (input.kind === 'upload') fsp.rm(input.filePath, { force: true }).catch(() => {});
+    await store.flush();
   }
 }
 
@@ -478,102 +499,91 @@ function sourceFailureResponse(res, err) {
   return res.status(limited ? 429 : 502).json({ error: err.message, code: err.code, retryAfter: err.retryAfter });
 }
 
-app.post('/api/detect', auth.requireAuth, async (req, res) => {
-  const url = String(req.body?.url || '').trim();
-  if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'A valid URL is required.' });
+function linkInput(raw) {
+  const link = parseLink(String(raw || '').trim());
+  if (!link) return null;
+  // Do not retain share parameters for public single-video requests.
+  const url = link.provider === 'YouTube' ? 'https://' + link.name : link.url;
+  return {kind:'url', url, provider:link.provider};
+}
 
+function optionsFor(user, body) {
+  const preset = Object.hasOwn(config.presets, body.preset) ? config.presets[body.preset] : config.presets.default;
+  const speed = planFor(user).speedControl ? Number(body.speed) || preset.speed : preset.speed;
+  return {
+    speed, amplify: body.amplify == null ? convert.deriveAmplify(speed) : Number(body.amplify),
+    normalize: body.normalize === true || body.normalize === 'true',
+    preset: preset.id, format: body.format === 'mp3' ? 'mp3' : 'ogg',
+  };
+}
+
+function canRun(user, count) {
+  if (store.getUser(user.id)?.blocked) return {status:403, error:'Account blocked.'};
+  if (!store.settings().features.convert) return {status:503, error:'Conversion is temporarily disabled.'};
+  const left = quotaLeft(user);
+  if (left !== null && left < count) return {status:402, error:'Daily conversion limit reached.', code:'QUOTA_EXCEEDED'};
+  return null;
+}
+const maxBytes = user => planFor(user).maxFileMb * 1024 * 1024;
+
+bot.install(app, {
+  requireAuth: auth.requireAuth, upload, queue, canRun, quotaLeft, optionsFor, createJob, runPipeline, maxBytes,
+});
+
+app.post('/api/detect', auth.requireAuth, async (req, res) => {
+  const input = linkInput(req.body?.url);
+  if (!input) return res.status(400).json({error:'A valid individual media link is required.'});
   try {
-    const meta = await convert.metadata(url);
+    const meta = ['YouTube', 'SoundCloud'].includes(input.provider)
+      ? await convert.metadata(input.url) : await directMedia.read(input.url);
     res.json({
-      ok: true,
-      title: meta.title,
-      artist: meta.artist,
-      duration: convert.formatDuration(meta.durationSec),
-      durationSec: meta.durationSec,
-      thumbnail: meta.thumbnail,
-      platform: /soundcloud/i.test(url) ? 'soundcloud' : 'youtube',
-      estimatedParts: Math.max(1, Math.ceil(meta.durationSec / config.roblox.maxAssetSeconds)),
+      ok:true, title:meta.title, artist:meta.artist, thumbnail:meta.thumbnail,
+      platform:input.provider.toLowerCase(), durationSec:meta.durationSec,
+      duration:meta.durationSec ? convert.formatDuration(meta.durationSec) : 'Duration after conversion',
+      estimatedParts: req.body?.format === 'mp3' ? 1 :
+        (meta.durationSec ? Math.ceil(meta.durationSec / config.roblox.maxAssetSeconds) : null),
     });
   } catch (err) {
     sourceFailureResponse(res, err);
   }
 });
 
-app.post('/api/convert', auth.requireAuth, async (req, res) => {
-  if (!store.settings().features.convert) {
-    return res.status(503).json({ error: 'Conversion is temporarily disabled.' });
+function submitOne(req, res, input) {
+  const user = req.user;
+  const denied = queue.check(user.id) || canRun(user, 1);
+  if (denied) {
+    if (input.kind === 'upload') fsp.rm(input.filePath, {force:true}).catch(() => {});
+    return res.status(denied.status).json({error:denied.error, code:denied.code});
   }
+  const options = optionsFor(user, req.body);
+  const job = createJob(user);
+  job.meta = {title: input.originalName || '', artist:'', platform:input.provider || 'upload'};
+  queue.add(user.id, async () => {
+    await runPipeline(job, user, input, options);
+    return false;
+  }, () => {
+    job.error = 'Conversion interrupted.';
+    setStage(job, 'error', job.error);
+  });
+  res.json({ok:true, jobId:job.id, stream:'/api/jobs/' + job.id + '/stream'});
+}
 
-  const left = quotaLeft(req.user);
-  if (left !== null && left <= 0) {
-    return res.status(402).json({ error: 'Daily free limit reached.', code: 'QUOTA_EXCEEDED' });
-  }
-
-  const url = String(req.body?.url || '').trim();
-  if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'A valid URL is required.' });
-
-  const pause = convert.sourcePause(url);
+app.post('/api/convert', auth.requireAuth, (req, res) => {
+  const input = linkInput(req.body?.url);
+  if (!input) return res.status(400).json({error:'A valid individual media link is required.'});
+  const pause = convert.sourcePause(input.url);
   if (pause) return sourceFailureResponse(res, pause);
-
-  const presetId = String(req.body?.preset || 'default');
-  const preset = config.presets[presetId] || config.presets.default;
-  const plan = planFor(req.user);
-
-  const options = {
-    speed: plan.speedControl ? Number(req.body?.speed) || preset.speed : preset.speed,
-    amplify:
-      req.body?.amplify === undefined || req.body?.amplify === null
-        ? convert.deriveAmplify(plan.speedControl ? Number(req.body?.speed) || preset.speed : preset.speed)
-        : Number(req.body.amplify),
-    normalize: Boolean(req.body?.normalize),
-    preset: preset.id,
-  };
-
-  const job = createJob(req.user);
-  job.meta = { title: '', artist: '', platform: 'youtube' };
-  res.json({ ok: true, jobId: job.id, stream: `/api/jobs/${job.id}/stream` });
-
-  runPipeline(job, req.user, { kind: 'url', url }, options).catch(() => {});
+  submitOne(req, res, input);
 });
 
-app.post('/api/convert-upload', auth.requireAuth, upload.single('file'), async (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'No file received.' });
-
-  const plan = planFor(req.user);
-  const maxBytes = plan.maxFileMb * 1024 * 1024;
-  if (req.file.size > maxBytes) {
-    fsp.rm(req.file.path, { force: true }).catch(() => {});
-    return res.status(413).json({ error: `File is larger than ${plan.maxFileMb} MB.` });
+app.post('/api/convert-upload', auth.requireAuth, upload.single('file'), (req, res) => {
+  if (!req.file) return res.status(400).json({error:'No file received.'});
+  if (req.file.size > maxBytes(req.user)) {
+    fsp.rm(req.file.path, {force:true}).catch(() => {});
+    return res.status(413).json({error:'File exceeds your plan limit.'});
   }
-
-  const left = quotaLeft(req.user);
-  if (left !== null && left <= 0) {
-    fsp.rm(req.file.path, { force: true }).catch(() => {});
-    return res.status(402).json({ error: 'Daily free limit reached.', code: 'QUOTA_EXCEEDED' });
-  }
-
-  const presetId = String(req.body?.preset || 'default');
-  const preset = config.presets[presetId] || config.presets.default;
-
-  const options = {
-    speed: plan.speedControl ? Number(req.body?.speed) || preset.speed : preset.speed,
-    amplify:
-      req.body?.amplify === undefined || req.body?.amplify === null
-        ? convert.deriveAmplify(preset.speed)
-        : Number(req.body.amplify),
-    normalize: Boolean(req.body?.normalize),
-    preset: preset.id,
-  };
-
-  const job = createJob(req.user);
-  job.meta = { title: req.file.originalname, artist: '', platform: 'upload' };
-  res.json({ ok: true, jobId: job.id, stream: `/api/jobs/${job.id}/stream` });
-
-  runPipeline(job, req.user, { kind: 'upload', filePath: req.file.path, originalName: req.file.originalname }, options).catch(
-    () => {}
-  );
+  submitOne(req, res, {kind:'upload', filePath:req.file.path, originalName:req.file.originalname});
 });
-
 app.get('/api/jobs/:id', auth.requireAuth, (req, res) => {
   const job = jobs.get(req.params.id);
   if (!job || job.userId !== req.user.id) return res.status(404).json({ error: 'Job not found.' });
@@ -616,7 +626,7 @@ app.get('/api/jobs/:id/stream', auth.requireAuth, (req, res) => {
 app.get('/api/file/:name', auth.requireAuth, (req, res) => {
   const name = path.basename(req.params.name);
   const file = path.join(OUT_DIR, name);
-  if (!fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' });
+  if (fileOwners.get(name) !== req.user.id || !fs.existsSync(file)) return res.status(404).json({ error: 'File not found.' });
   res.sendFile(file);
 });
 
@@ -720,7 +730,7 @@ app.post('/api/roblox/upload', auth.requireAuth, async (req, res) => {
   for (const rawName of fileNames) {
     const fileName = path.basename(String(rawName));
     const filePath = path.join(OUT_DIR, fileName);
-    if (!fs.existsSync(filePath)) {
+    if (fileOwners.get(fileName) !== req.user.id || !fs.existsSync(filePath)) {
       results.push({ fileName, ok: false, error: 'File no longer exists on the server.' });
       continue;
     }
@@ -730,7 +740,7 @@ app.post('/api/roblox/upload', auth.requireAuth, async (req, res) => {
       apiKey,
       buffer,
       fileName,
-      mimeType: 'audio/ogg',
+      mimeType: fileName.endsWith('.mp3') ? 'audio/mpeg' : 'audio/ogg',
       displayName: displayName || fileName.replace(/\.[^.]+$/, ''),
       description,
       creatorType: req.user.roblox.creatorType || 'user',
@@ -1099,7 +1109,7 @@ app.use((req, res) => {
 
 if (config.isVercel || require.main !== module) {
   module.exports = app;
-} else app.listen(config.port, () => {
+} else app.listen(config.port, '0.0.0.0', () => {
   console.log(`BLACKMAMERSTUDIO clone → ${config.baseUrl}`);
   console.log(`  Discord OAuth : ${config.discord.clientSecret ? 'configured' : 'PKCE public client'}`);
   console.log(`  Dev login     : ${config.discord.allowDevLogin ? 'enabled' : 'disabled'}`);

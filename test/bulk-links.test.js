@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 
-const script = fs.readFileSync(path.join(__dirname, '../public/js/bulk.js'), 'utf8');
+const script = ['media-links.js','bulk.js'].map(name => fs.readFileSync(path.join(__dirname, '../public/js/', name), 'utf8')).join('\n');
 function client() {
   // Run the queue with no mounted page. The fake API never accesses a real media host.
   const window = {};
@@ -51,28 +51,39 @@ test('empty, oversized and over-quota batches make zero API calls', () => {
   assert.throws(() => bulk.startLinks(Array.from({length:51}, (_,i) => c + i).join('\n'), settings), /50/);
 });
 
-for (const mode of ['http', 'job']) {
-  test('429 from ' + mode + ' skips the same provider while other links convert sequentially', async () => {
-    const calls = [];
-    const api = async (url, request) => {
-      const limited = { code: 'YT_RATE_LIMIT', retryAfter: 300, error: 'Rate limited' };
-      if (url === '/api/convert') {
-        assert.equal(request.body.preset, 'faster');
-        assert.equal(request.body.normalize, true);
-        calls.push(request.body.url);
-        if (mode === 'http' && request.body.url === a) throw Object.assign(new Error('429'), {status: 429, data: limited});
-        return {jobId: calls.length};
-      }
-      assert.equal(url, '/api/jobs/' + calls.length);
-      if (calls.length === 1) return { stage:'error', ...limited };
-      return {stage:'done', parts: [{fileName:'test.ogg'}]};
-    };
-    const bulk = client();
-    const settings = options(api, 4);
-    await bulk.startLinks([a, a, b, c, file].join('\n'), settings);
-    assert.deepEqual(calls, [a, c, file]);
-    assert.equal(settings.me.quota.left, 2);
-    assert.equal(bulk.isRunning(), false);
-    assert.equal(bulk.retryPending(), true);
-  });
-}
+test('one authenticated request sends the entire deduplicated list and the selected format', async () => {
+  const calls = [];
+  const bulk = client();
+  const settings = options(async (path, request) => {
+    calls.push(path);
+    assert.equal(path, '/api/bot-blackmamermp3/batches');
+    assert.equal(request.method, 'POST');
+    assert.deepEqual(Array.from(request.body.urls), [a, b, c, file]);
+    assert.equal(request.body.format, 'mp3');
+    assert.equal(request.body.preset, 'faster');
+    assert.equal(request.body.normalize, true);
+    return {batch: {running:false, id:'test', quotaLeft:2, retryAfter:300, items:[
+      {status:'error'}, {status:'skipped'}, {status:'done'}, {status:'done'}
+    ]}};
+  }, 4);
+  settings.format = 'mp3';
+  await bulk.startLinks([a,a,b,c,file].join('\n'), settings);
+  assert.equal(calls.length, 1);
+  assert.equal(settings.me.quota.left, 2);
+  assert.equal(bulk.retryPending(), true);
+  assert.equal(bulk.isRunning(), false);
+});
+
+test('restoring a finished queue fetches the account snapshot without resubmission', async () => {
+  const bulk = client();
+  const calls = [];
+  const settings = options(async (url, options) => {
+    calls.push(url);
+    assert.equal(options, undefined);
+    return {batch:{id:'test', running:false, quotaLeft:1, items:[{status:'done'}]}};
+  }, 2);
+  await bulk.restore(settings);
+  await bulk.restore(settings);
+  assert.deepEqual(calls, ['/api/bot-blackmamermp3/batches/latest']);
+  assert.equal(settings.me.quota.left, 1);
+});

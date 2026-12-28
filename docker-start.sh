@@ -1,4 +1,6 @@
 #!/bin/sh
 set -eu
-"$YOUTUBE_SOURCE_PATH" --version
+echo "bot-blackmamermp3 API | yt-dlp $("$YTDLP_PATH" --version)"
+"$FFMPEG_PATH" -version >/dev/null
+"$FFPROBE_PATH" -version >/dev/null
 exec node /app/server.js

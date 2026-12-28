@@ -7,17 +7,25 @@ Website premium dark/red/silver yang sudah diubah langsung dari proyek ZIP yang 
 Di **Convert → Bulk links**, tempel satu link per baris untuk audio yang boleh kamu gunakan. Bisa juga langsung tempel beberapa baris di kolom **Paste link**. Pilih preset dan normalisasi, lalu periksa jumlah link sebelum menekan **Convert**.
 
 - Maksimal 50 link unik, tetap mengikuti kuota akun. Gunakan URL satu video YouTube, trek SoundCloud, atau link HTTPS langsung ke file media. Baris kosong, duplikat dan link yang tidak valid dilewati.
-- Biarkan tab tetap terbuka. Antrean berjalan di browser satu per satu dan akan hilang jika tab dimuat ulang. Tombol **Stop after current item** menyelesaikan item aktif. **Retry unfinished links** menggunakan pengaturan batch awal dan mempertahankan hasil yang sudah selesai.
-- Saat sumber membatasi akses atau meminta verifikasi, item berikutnya dari sumber itu dilewati. Sumber lain tetap diproses. Jeda aplikasi tidak menjamin sumber sudah membuka akses.
-- Setelah antrean selesai, klik **Pilih file audio** pada baris gagal atau dilewati untuk langsung memproses file milikmu dengan pengaturan yang sama. Hasilnya ikut masuk ke ZIP tanpa mengulang link lain.
-- Unduh per file atau gunakan **Download all as ZIP** untuk total hasil hingga 180 MB.
+- Pilih **OGG · Roblox auto-split** atau **MP3 · 192 kbps**. Klik **Convert** dan tunggu kartu **Server queue**. Setelah itu tab boleh ditutup. Buka kembali **Convert** dengan akun yang sama untuk melihat antrean link terakhir. Untuk unggahan dari perangkat, biarkan tab terbuka sampai semua file terkirim.
+- **Stop after current item** menghentikan antrean setelah item aktif. **Retry unfinished links** hanya mengulang item yang belum selesai. Jika sumber membatasi atau menolak akses, link berikutnya dari sumber itu dilewati. Sumber lain tetap diproses.
+- Klik **Pilih file audio** untuk mengganti link gagal dengan file milikmu. Unduh satu per satu atau **Download all as ZIP** hingga 180 MB.
+- Unduh hasil sebelum membuat antrean link baru. Hanya antrean terakhir per akun yang ditampilkan. Setiap file dihapus setelah dua jam. Antrean dan hasil hilang lebih awal jika proses dimulai ulang, deploy berganti, atau [Render Free masuk mode tidur](https://render.com/docs/free) setelah 15 menit tanpa trafik masuk.
 
-## Mesin YouTube
+## API bot-blackmamermp3
 
-Docker Linux x64 membangun program C# dengan .NET 10 dan [YoutubeExplode](https://github.com/Tyrrrz/YoutubeExplode). `YOUTUBE_SOURCE_PATH` menunjuk ke program tersebut. YouTube tidak memakai cookie akun, proxy atau layanan lain sebagai cadangan jika akses ditolak. SoundCloud dan file dari URL lain tetap memakai yt-dlp. FFmpeg membuat hasil OGG.
+Adaptasi bot Node.js menjalankan antrean dalam proses web, tanpa akun Discord, proses di PC atau token bot. yt-dlp membaca judul dan sumber dalam satu proses per link YouTube atau SoundCloud. File HTTPS langsung dibaca secara streaming. FFmpeg mengatur speed dan normalisasi lalu mengodekan hasil sekali. Sumber yang menolak akses tidak dicoba ulang lewat layanan lain. Worker C# lama hanya aktif untuk instalasi yang mengatur `YOUTUBE_SOURCE_PATH`.
 
-Untuk memakai mesin C# di Windows dengan .NET 10 SDK, jalankan `dotnet build youtube/YouTubeSource.csproj -c Release` lalu isi `YOUTUBE_SOURCE_PATH` dengan lokasi absolut `youtube/bin/Release/net10.0/YouTubeSource.exe` sebelum menjalankan Node. Jika variabel ini kosong, instalasi lokal tetap memakai yt-dlp. Jalankan `node --test` untuk menguji antrean dan penanganan error tanpa mengambil media eksternal.
+Semua endpoint memakai sesi login web. Awalan API adalah `/api/bot-blackmamermp3/batches`.
 
+| Metode | Path setelah awalan | Fungsi |
+| --- | --- | --- |
+| POST | kosong | JSON `{"urls":["https://media.example.com/sample.wav"],"format":"mp3","preset":"default","normalize":false}` mengembalikan HTTP 202 dan `batch.id` |
+| GET | `/latest` atau `/:id` | Status, kuota dan hasil untuk pemilik |
+| POST | `/:id/stop` atau `/:id/retry` | Hentikan setelah item aktif atau ulangi yang belum selesai |
+| POST | `/:id/items/:index/file` | Ganti satu item dengan unggahan multipart `file`. Indeks mulai dari nol |
+
+Satu akun bisa menjalankan satu antrean pada satu waktu. Server memproses satu item per giliran agar akun dapat bergantian. Tes dengan `node --test` memakai dua nada sintetis di `public/media/bot-test/`. Untuk uji di server, tempel URL HTTPS situs sendiri dengan akhiran `/media/bot-test/tone-440.wav` dan `/media/bot-test/tone-880.wav` di **Bulk links**. Setiap hasil sukses memakai satu kuota.
 ## Jalankan di Windows
 
 1. Install **Node.js LTS** (minimal Node 18), FFmpeg + ffprobe, dan yt-dlp jika ingin konversi link YouTube/SoundCloud.
